@@ -1,4 +1,4 @@
-import { renderMarkdown, updateTicketText } from "./lib/frontmatter.js";
+import { renderMarkdown, sourceOffsetAt, updateTicketText } from "./lib/frontmatter.js";
 import { FORMAT_VERSION } from "./lib/format.js";
 import { scoreTicket } from "./lib/search.js";
 import {
@@ -739,7 +739,8 @@ function buildDrawer() {
   });
   $("f-body").addEventListener("input", () => autoGrow($("f-body")));
   $("f-preview").addEventListener("click", (e) => {
-    if (!e.target.closest("a") && !readOnly()) setBodyMode("write", { focus: true });
+    if (e.target.closest("a") || readOnly()) return;
+    setBodyMode("write", { focus: true, caret: caretFromPreview(e) });
   });
   els.drawerContent.querySelectorAll(".dt-tabs button").forEach((b) =>
     b.addEventListener("click", () => setBodyMode(b.dataset.mode, { focus: b.dataset.mode === "write" }))
@@ -832,7 +833,30 @@ function suggestLabels() {
     .join("");
 }
 
-function setBodyMode(mode, { focus = false } = {}) {
+// The description offset matching a click in the preview, or null (end of
+// text) when the click isn't on a rendered block.
+function caretFromPreview(e) {
+  let node, offset;
+  if (document.caretPositionFromPoint) {
+    const p = document.caretPositionFromPoint(e.clientX, e.clientY);
+    if (p) ({ offsetNode: node, offset } = p);
+  } else if (document.caretRangeFromPoint) {
+    const r = document.caretRangeFromPoint(e.clientX, e.clientY);
+    if (r) ({ startContainer: node, startOffset: offset } = r);
+  }
+  if (!node) return null;
+  const el = node.nodeType === Node.ELEMENT_NODE ? node : node.parentElement;
+  const block = el && el.closest("[data-line]");
+  if (!block || !e.currentTarget.contains(block)) return null;
+  const range = document.createRange();
+  range.selectNodeContents(block);
+  range.setEnd(node, offset);
+  const raw = document.getElementById("f-body").value;
+  const lead = raw.length - raw.trimStart().length; // the preview renders trimmed text
+  return lead + sourceOffsetAt(raw.trim(), Number(block.dataset.line), range.toString().length);
+}
+
+function setBodyMode(mode, { focus = false, caret = null } = {}) {
   const d = state.drawer;
   d.bodyMode = mode;
   const body = document.getElementById("f-body");
@@ -844,7 +868,11 @@ function setBodyMode(mode, { focus = false } = {}) {
     preview.innerHTML = text ? renderMarkdown(text) : `<p class="dt-empty">No description.</p>`;
   } else {
     autoGrow(body);
-    if (focus) body.focus();
+    if (focus) {
+      // Keep the drawer where it is: the editor sits where the preview was.
+      if (caret != null) body.setSelectionRange(caret, caret);
+      body.focus({ preventScroll: caret != null });
+    }
   }
   els.drawerContent.querySelectorAll(".dt-tabs button").forEach((b) =>
     b.classList.toggle("active", b.dataset.mode === mode)

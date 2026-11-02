@@ -7,7 +7,9 @@
 // (`key: [a, b]`) and block lists (`key:` followed by `  - item` lines).
 // renderMarkdown covers headings, bold/italic, inline code, fenced code blocks,
 // links, unordered and ordered lists, and paragraphs. All text is HTML-escaped
-// first, so its output is safe to inject with innerHTML.
+// first, so its output is safe to inject with innerHTML. Every block carries
+// `data-line` (its first source line) so sourceOffsetAt can map a click in
+// the rendered text back to a position in the markdown.
 
 // Returns { data, body, fmLines } where fmLines is null when there is no
 // frontmatter block (or it is never closed).
@@ -154,6 +156,7 @@ export function renderMarkdown(md) {
     // fenced code block
     if (/^```/.test(line.trim())) {
       closeList();
+      const start = i;
       const buf = [];
       i++;
       while (i < lines.length && !/^```/.test(lines[i].trim())) {
@@ -161,7 +164,7 @@ export function renderMarkdown(md) {
         i++;
       }
       i++; // consume closing fence
-      html.push(`<pre><code>${buf.join("\n")}</code></pre>`);
+      html.push(`<pre data-line="${start}"><code>${buf.join("\n")}</code></pre>`);
       continue;
     }
 
@@ -170,7 +173,7 @@ export function renderMarkdown(md) {
     if (heading) {
       closeList();
       const level = heading[1].length;
-      html.push(`<h${level}>${renderInline(heading[2])}</h${level}>`);
+      html.push(`<h${level} data-line="${i}">${renderInline(heading[2])}</h${level}>`);
       i++;
       continue;
     }
@@ -182,7 +185,7 @@ export function renderMarkdown(md) {
         html.push("<ul>");
         listType = "ul";
       }
-      html.push(`<li>${renderInline(line.replace(/^\s*[-*]\s+/, ""))}</li>`);
+      html.push(`<li data-line="${i}">${renderInline(line.replace(/^\s*[-*]\s+/, ""))}</li>`);
       i++;
       continue;
     }
@@ -194,7 +197,7 @@ export function renderMarkdown(md) {
         html.push("<ol>");
         listType = "ol";
       }
-      html.push(`<li>${renderInline(line.replace(/^\s*\d+\.\s+/, ""))}</li>`);
+      html.push(`<li data-line="${i}">${renderInline(line.replace(/^\s*\d+\.\s+/, ""))}</li>`);
       i++;
       continue;
     }
@@ -208,6 +211,7 @@ export function renderMarkdown(md) {
 
     // paragraph (accumulate consecutive non-blank, non-special lines)
     closeList();
+    const start = i;
     const para = [line];
     i++;
     while (
@@ -218,9 +222,77 @@ export function renderMarkdown(md) {
       para.push(lines[i]);
       i++;
     }
-    html.push(`<p>${renderInline(para.join(" "))}</p>`);
+    html.push(`<p data-line="${start}">${renderInline(para.join(" "))}</p>`);
   }
 
   closeList();
   return html.join("\n");
+}
+
+// Source indices of the characters of `text` that renderInline shows, in
+// order (markup like `**`, backticks and link urls is skipped).
+function visibleIndices(text, base = 0, out = []) {
+  let i = 0;
+  while (i < text.length) {
+    const rest = text.slice(i);
+    let m;
+    if ((m = rest.match(/^`([^`]+)`/))) {
+      for (let k = 0; k < m[1].length; k++) out.push(base + i + 1 + k);
+    } else if ((m = rest.match(/^\[([^\]]+)\]\(([^)\s]+)\)/))) {
+      visibleIndices(m[1], base + i + 1, out);
+    } else if ((m = rest.match(/^\*\*([^*]+)\*\*/))) {
+      visibleIndices(m[1], base + i + 2, out);
+    } else if ((m = rest.match(/^\*([^*]+)\*/))) {
+      visibleIndices(m[1], base + i + 1, out);
+    } else {
+      out.push(base + i);
+      i++;
+      continue;
+    }
+    i += m[0].length;
+  }
+  return out;
+}
+
+// Where to put the cursor in `md` for a click `visible` characters into the
+// rendered text of the block that starts at source line `line` (its
+// `data-line`). Assumes "\n" line endings, as in a textarea.
+export function sourceOffsetAt(md, line, visible) {
+  const lines = md.split("\n");
+  if (!(line >= 0 && line < lines.length)) return md.length;
+  let start = 0;
+  for (let k = 0; k < line; k++) start += lines[k].length + 1;
+  const first = lines[line];
+
+  // fenced code: the text shown is the lines between the fences, verbatim
+  if (/^```/.test(first.trim())) {
+    let end = line + 1;
+    while (end < lines.length && !/^```/.test(lines[end].trim())) end++;
+    const codeStart = start + first.length + 1;
+    const code = lines.slice(line + 1, end).join("\n");
+    return Math.min(codeStart + Math.max(0, visible), codeStart + code.length, md.length);
+  }
+
+  let prefix = 0;
+  let text;
+  const marker = first.match(/^#{1,6}\s+|^\s*[-*]\s+|^\s*\d+\.\s+/);
+  if (marker) {
+    prefix = marker[0].length;
+    text = first.slice(prefix);
+  } else {
+    // paragraph: its lines are joined with a space, which maps to the "\n"
+    let end = line + 1;
+    while (
+      end < lines.length &&
+      lines[end].trim() !== "" &&
+      !/^(#{1,6})\s|^\s*[-*]\s|^\s*\d+\.\s|^```/.test(lines[end])
+    ) end++;
+    text = lines.slice(line, end).join("\n");
+  }
+
+  const idx = visibleIndices(text);
+  const at = visible <= 0 ? (idx.length ? idx[0] : 0)
+    : visible < idx.length ? idx[visible]
+    : idx.length ? idx[idx.length - 1] + 1 : text.length;
+  return start + prefix + at;
 }
