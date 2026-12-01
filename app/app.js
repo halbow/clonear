@@ -90,12 +90,12 @@ async function boot() {
       if (first) first.click();
     }
   });
-  els.drawerClose.addEventListener("click", closeDrawer);
-  els.drawerOverlay.addEventListener("click", closeDrawer);
+  els.drawerClose.addEventListener("click", requestCloseDrawer);
+  els.drawerOverlay.addEventListener("click", requestCloseDrawer);
   window.addEventListener("hashchange", syncFromUrl);
   document.addEventListener("keydown", onGlobalKey);
   window.addEventListener("beforeunload", (e) => {
-    if (state.drawer && state.drawer.dirty) e.preventDefault();
+    if (unsavedWork(state.drawer)) e.preventDefault();
   });
 
   const stored = fsSupported ? await loadHandle() : null;
@@ -749,7 +749,7 @@ function buildDrawer() {
   if ($("f-copy-id")) $("f-copy-id").addEventListener("click", copyTicketId);
 
   const action = (name) => els.drawerContent.querySelector(`[data-action="${name}"]`);
-  if (action("cancel")) action("cancel").addEventListener("click", closeDrawer);
+  if (action("cancel")) action("cancel").addEventListener("click", requestCloseDrawer);
   if (action("create")) action("create").addEventListener("click", createFromDrawer);
   if (action("delete")) {
     const btn = action("delete");
@@ -1112,7 +1112,7 @@ function openSettings(projectId) {
       setSaveStatus("Unsaved");
     });
   }
-  els.drawerContent.querySelector('[data-action="cancel"]').addEventListener("click", closeDrawer);
+  els.drawerContent.querySelector('[data-action="cancel"]').addEventListener("click", requestCloseDrawer);
   els.drawerContent.querySelector('[data-action="save"]').addEventListener("click", () => saveSettings());
   els.drawer.hidden = false;
   els.drawerOverlay.hidden = false;
@@ -1248,6 +1248,7 @@ function showSettingsConflict() {
 }
 
 function showBanner(html) {
+  if (state.drawer) state.drawer.confirmingClose = false; // any new banner replaces the close confirmation
   const banner = document.getElementById("dt-banner");
   if (!banner) return;
   banner.hidden = !html;
@@ -1269,6 +1270,49 @@ function showDrawer() {
   requestAnimationFrame(() => els.drawer.classList.add("open"));
 }
 
+// What closing the drawer right now would lose, or null if nothing. Edits to an
+// existing ticket autosave on close, so they only count when a conflict blocks
+// that save.
+function unsavedWork(d) {
+  if (!d) return null;
+  if (d.mode === "create") {
+    const f = readForm();
+    return f.title || f.body.trim() || f.assignee || f.labels.length ? "This new ticket has not been created yet." : null;
+  }
+  if (d.mode === "settings" && d.dirty) return "Your settings changes are not saved.";
+  if (d.mode === "edit" && d.dirty && d.conflict) return "Your last edits were not saved.";
+  return null;
+}
+
+// User-initiated close (overlay click, close button, Escape, Cancel): ask
+// before throwing away unsaved work.
+function requestCloseDrawer() {
+  const d = state.drawer;
+  const lost = unsavedWork(d);
+  if (!lost) return closeDrawer();
+  if (d.confirmingClose) return dismissCloseConfirm(); // second Escape/click: keep editing
+  showBanner(`
+    <span>${escapeHtml(lost)} Discard it?</span>
+    <span class="dt-banner-actions">
+      <button type="button" class="btn" data-banner="keep">Keep editing</button>
+      <button type="button" class="btn btn-danger" data-banner="discard">Discard</button>
+    </span>`);
+  d.confirmingClose = true;
+  const banner = document.getElementById("dt-banner");
+  banner.querySelector('[data-banner="keep"]').addEventListener("click", dismissCloseConfirm);
+  banner.querySelector('[data-banner="discard"]').addEventListener("click", closeDrawer);
+  banner.querySelector('[data-banner="keep"]').focus();
+}
+
+function dismissCloseConfirm() {
+  const d = state.drawer;
+  if (!d || !d.confirmingClose) return;
+  d.confirmingClose = false;
+  showBanner(null);
+  // Put back the conflict banner the confirmation replaced.
+  if (d.conflict) d.mode === "settings" ? showSettingsConflict() : showConflictBanner();
+}
+
 function closeDrawer() {
   const d = state.drawer;
   if (d && d.mode === "edit" && d.dirty && !d.conflict) saveNow();
@@ -1282,7 +1326,7 @@ function closeDrawer() {
 function onGlobalKey(e) {
   const d = state.drawer;
   if (e.key === "Escape" && d) {
-    closeDrawer();
+    requestCloseDrawer();
   } else if ((e.metaKey || e.ctrlKey) && e.key === "s" && d) {
     e.preventDefault();
     if (d.mode === "settings") saveSettings();
