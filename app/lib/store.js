@@ -189,6 +189,40 @@ export function projectFromParts(id, clonearMd, dirNames) {
 // --------------------------------------------------------------------------- //
 export const fsSupported = typeof window !== "undefined" && typeof window.showDirectoryPicker === "function";
 
+// How long to wait on a stored folder handle before giving up on it. Chrome
+// can leave calls on the handle of a deleted folder pending forever.
+export const HANDLE_TIMEOUT_MS = 1500;
+
+const TIMED_OUT = Symbol("timed out");
+
+// Resolves like `promise`, or with `fallback` if it hasn't settled within `ms`.
+export function withTimeout(promise, ms, fallback) {
+  let timer;
+  const timeout = new Promise((resolve) => (timer = setTimeout(() => resolve(fallback), ms)));
+  return Promise.race([Promise.resolve(promise), timeout]).finally(() => clearTimeout(timer));
+}
+
+// Where a stored folder handle stands: "granted" (readable now), "prompt" or
+// "denied" (needs requestPermission), or "gone" (deleted, moved, or not
+// answering).
+export async function folderStatus(handle, ms = HANDLE_TIMEOUT_MS) {
+  try {
+    const perm = await withTimeout(handle.queryPermission({ mode: "readwrite" }), ms, TIMED_OUT);
+    if (perm === TIMED_OUT) return "gone";
+    if (perm !== "granted") return perm;
+    // Permission can outlive the folder: read it to be sure it's still there.
+    const read = await withTimeout(handle.values().next(), ms, TIMED_OUT);
+    return read === TIMED_OUT ? "gone" : "granted";
+  } catch (err) {
+    if (err && (err.name === "NotFoundError" || err.name === "NotAllowedError")) return "gone";
+    throw err;
+  }
+}
+
+// isSameEntry that answers false rather than hanging or throwing.
+export const sameEntry = (a, b, ms = HANDLE_TIMEOUT_MS) =>
+  withTimeout(a.isSameEntry(b).catch(() => false), ms, false);
+
 async function listEntries(dir) {
   const entries = [];
   for await (const [name, handle] of dir.entries()) {
@@ -223,8 +257,9 @@ export class FsBackend {
     return false;
   }
 
-  async hasPermission() {
-    return (await this.root.queryPermission({ mode: "readwrite" })) === "granted";
+  // "granted" | "prompt" | "denied" | "gone": see folderStatus.
+  status() {
+    return folderStatus(this.root);
   }
 
   // Accepts: a single project folder, a folder containing projects/ or tickets/
@@ -464,8 +499,8 @@ export class ReadOnlyBackend extends FsBackend {
     return true;
   }
 
-  async hasPermission() {
-    return true;
+  async status() {
+    return "granted";
   }
 
   async writeTicket() {
@@ -576,13 +611,15 @@ export function saveHandle(handle, projects = null) {
 async function writeRecent(handle, projects) {
   const others = [];
   let known = [];
-  for (const f of await loadRecentFolders()) {
-    if (await f.handle.isSameEntry(handle).catch(() => false)) known = f.projects;
+  const recent = await loadRecentFolders();
+  const same = await Promise.all(recent.map((f) => sameEntry(f.handle, handle)));
+  recent.forEach((f, i) => {
+    if (same[i]) known = f.projects;
     else others.push(f);
-  }
-  const recent = [{ handle, projects: projects || known }, ...others].slice(0, MAX_RECENT);
+  });
+  const updated = [{ handle, projects: projects || known }, ...others].slice(0, MAX_RECENT);
   return withStore("readwrite", (s) => {
-    s.put(recent, recentKey());
+    s.put(updated, recentKey());
     return s.put(handle, handleKey());
   });
 }
@@ -592,3 +629,28 @@ export const loadRecentFolders = () =>
   withStore("readonly", (s) => s.get(recentKey())).then((r) => r || [], () => []);
 export const loadHandle = () => withStore("readonly", (s) => s.get(handleKey())).catch(() => null);
 export const forgetHandle = () => withStore("readwrite", (s) => s.delete(handleKey()));
+
+// Drops the folders that are gone (see folderStatus) from the recent list,
+// and forgets the folder to reopen if it is gone. Returns the folders kept.
+// Handles can't be compared once their folder is deleted (isSameEntry hangs),
+// so this checks each one rather than matching them.
+export function pruneRecentFolders() {
+  const run = saving.catch(() => {}).then(async () => {
+    const recent = await loadRecentFolders();
+    const stored = await loadHandle();
+    const [statuses, storedStatus] = await Promise.all([
+      Promise.all(recent.map((f) => folderStatus(f.handle).catch(() => "gone"))),
+      stored ? folderStatus(stored).catch(() => "gone") : null,
+    ]);
+    const kept = recent.filter((_f, i) => statuses[i] !== "gone");
+    if (kept.length !== recent.length || storedStatus === "gone") {
+      await withStore("readwrite", (s) => {
+        s.put(kept, recentKey());
+        if (storedStatus === "gone") s.delete(handleKey());
+      });
+    }
+    return kept;
+  });
+  saving = run;
+  return run;
+}

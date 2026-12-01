@@ -11,7 +11,7 @@
     -->
     <meta
       http-equiv="Content-Security-Policy"
-      content="default-src 'none'; script-src 'sha256-YY2XfNYvdm6JGGROG4OumjGZFPP3TV252CzIz/BNODY=' 'sha256-FwYyPXbsv+iFzRJRB2I3WHqREaRpEwGkIBAzkusN+/c='; style-src 'self' 'unsafe-inline'; img-src data:; connect-src 'none'; form-action 'none'; base-uri 'none'"
+      content="default-src 'none'; script-src 'sha256-YY2XfNYvdm6JGGROG4OumjGZFPP3TV252CzIz/BNODY=' 'sha256-3FMR7mim1CrKIZwYkhroMNwMzSe36Uqo9kSxlpYeEMo='; style-src 'self' 'unsafe-inline'; img-src data:; connect-src 'none'; form-action 'none'; base-uri 'none'"
     />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>Clonear</title>
@@ -1271,6 +1271,40 @@ function projectFromParts(id, clonearMd, dirNames) {
 // --------------------------------------------------------------------------- //
 const fsSupported = typeof window !== "undefined" && typeof window.showDirectoryPicker === "function";
 
+// How long to wait on a stored folder handle before giving up on it. Chrome
+// can leave calls on the handle of a deleted folder pending forever.
+const HANDLE_TIMEOUT_MS = 1500;
+
+const TIMED_OUT = Symbol("timed out");
+
+// Resolves like `promise`, or with `fallback` if it hasn't settled within `ms`.
+function withTimeout(promise, ms, fallback) {
+  let timer;
+  const timeout = new Promise((resolve) => (timer = setTimeout(() => resolve(fallback), ms)));
+  return Promise.race([Promise.resolve(promise), timeout]).finally(() => clearTimeout(timer));
+}
+
+// Where a stored folder handle stands: "granted" (readable now), "prompt" or
+// "denied" (needs requestPermission), or "gone" (deleted, moved, or not
+// answering).
+async function folderStatus(handle, ms = HANDLE_TIMEOUT_MS) {
+  try {
+    const perm = await withTimeout(handle.queryPermission({ mode: "readwrite" }), ms, TIMED_OUT);
+    if (perm === TIMED_OUT) return "gone";
+    if (perm !== "granted") return perm;
+    // Permission can outlive the folder: read it to be sure it's still there.
+    const read = await withTimeout(handle.values().next(), ms, TIMED_OUT);
+    return read === TIMED_OUT ? "gone" : "granted";
+  } catch (err) {
+    if (err && (err.name === "NotFoundError" || err.name === "NotAllowedError")) return "gone";
+    throw err;
+  }
+}
+
+// isSameEntry that answers false rather than hanging or throwing.
+const sameEntry = (a, b, ms = HANDLE_TIMEOUT_MS) =>
+  withTimeout(a.isSameEntry(b).catch(() => false), ms, false);
+
 async function listEntries(dir) {
   const entries = [];
   for await (const [name, handle] of dir.entries()) {
@@ -1305,8 +1339,9 @@ class FsBackend {
     return false;
   }
 
-  async hasPermission() {
-    return (await this.root.queryPermission({ mode: "readwrite" })) === "granted";
+  // "granted" | "prompt" | "denied" | "gone": see folderStatus.
+  status() {
+    return folderStatus(this.root);
   }
 
   // Accepts: a single project folder, a folder containing projects/ or tickets/
@@ -1546,8 +1581,8 @@ class ReadOnlyBackend extends FsBackend {
     return true;
   }
 
-  async hasPermission() {
-    return true;
+  async status() {
+    return "granted";
   }
 
   async writeTicket() {
@@ -1658,13 +1693,15 @@ function saveHandle(handle, projects = null) {
 async function writeRecent(handle, projects) {
   const others = [];
   let known = [];
-  for (const f of await loadRecentFolders()) {
-    if (await f.handle.isSameEntry(handle).catch(() => false)) known = f.projects;
+  const recent = await loadRecentFolders();
+  const same = await Promise.all(recent.map((f) => sameEntry(f.handle, handle)));
+  recent.forEach((f, i) => {
+    if (same[i]) known = f.projects;
     else others.push(f);
-  }
-  const recent = [{ handle, projects: projects || known }, ...others].slice(0, MAX_RECENT);
+  });
+  const updated = [{ handle, projects: projects || known }, ...others].slice(0, MAX_RECENT);
   return withStore("readwrite", (s) => {
-    s.put(recent, recentKey());
+    s.put(updated, recentKey());
     return s.put(handle, handleKey());
   });
 }
@@ -1675,7 +1712,32 @@ const loadRecentFolders = () =>
 const loadHandle = () => withStore("readonly", (s) => s.get(handleKey())).catch(() => null);
 const forgetHandle = () => withStore("readwrite", (s) => s.delete(handleKey()));
 
-return { MARKER_FILE, SIZES, CONTAINER_DIRS, ConflictError, titleize, ticketFromText, nextTicketId, currentPrefix, prefixRenames, defaultPrefix, normalizePrefix, updateClonearMd, projectFromParts, fsSupported, FsBackend, directoryFromFiles, ReadOnlyBackend, saveHandle, loadRecentFolders, loadHandle, forgetHandle };
+// Drops the folders that are gone (see folderStatus) from the recent list,
+// and forgets the folder to reopen if it is gone. Returns the folders kept.
+// Handles can't be compared once their folder is deleted (isSameEntry hangs),
+// so this checks each one rather than matching them.
+function pruneRecentFolders() {
+  const run = saving.catch(() => {}).then(async () => {
+    const recent = await loadRecentFolders();
+    const stored = await loadHandle();
+    const [statuses, storedStatus] = await Promise.all([
+      Promise.all(recent.map((f) => folderStatus(f.handle).catch(() => "gone"))),
+      stored ? folderStatus(stored).catch(() => "gone") : null,
+    ]);
+    const kept = recent.filter((_f, i) => statuses[i] !== "gone");
+    if (kept.length !== recent.length || storedStatus === "gone") {
+      await withStore("readwrite", (s) => {
+        s.put(kept, recentKey());
+        if (storedStatus === "gone") s.delete(handleKey());
+      });
+    }
+    return kept;
+  });
+  saving = run;
+  return run;
+}
+
+return { MARKER_FILE, SIZES, CONTAINER_DIRS, ConflictError, titleize, ticketFromText, nextTicketId, currentPrefix, prefixRenames, defaultPrefix, normalizePrefix, updateClonearMd, projectFromParts, fsSupported, HANDLE_TIMEOUT_MS, withTimeout, folderStatus, sameEntry, FsBackend, directoryFromFiles, ReadOnlyBackend, saveHandle, loadRecentFolders, loadHandle, forgetHandle, pruneRecentFolders };
 })();
 
 // ---- app/app.js ----
@@ -1683,7 +1745,7 @@ return { MARKER_FILE, SIZES, CONTAINER_DIRS, ConflictError, titleize, ticketFrom
 const { renderMarkdown, sourceOffsetAt, updateTicketText } = __mod_lib_frontmatter;
 const { FORMAT_VERSION } = __mod_lib_format;
 const { scoreTicket } = __mod_lib_search;
-const { CONTAINER_DIRS, ConflictError, FsBackend, ReadOnlyBackend, SIZES, defaultPrefix, directoryFromFiles, fsSupported, loadHandle, loadRecentFolders, nextTicketId, normalizePrefix, prefixRenames, saveHandle, ticketFromText, titleize } = __mod_lib_store;
+const { CONTAINER_DIRS, ConflictError, FsBackend, ReadOnlyBackend, SIZES, defaultPrefix, directoryFromFiles, folderStatus, fsSupported, loadHandle, pruneRecentFolders, sameEntry, nextTicketId, normalizePrefix, prefixRenames, saveHandle, ticketFromText, titleize } = __mod_lib_store;
 const PRIORITIES = {
   urgent: { label: "Urgent", cls: "prio-urgent" },
   high: { label: "High", cls: "prio-high" },
@@ -1765,7 +1827,12 @@ async function boot() {
   const stored = fsSupported ? await loadHandle() : null;
   if (stored) {
     const backend = new FsBackend(stored);
-    if (await backend.hasPermission().catch(() => false)) return connect(backend);
+    const status = await backend.status().catch(() => "gone");
+    if (status === "granted") return connect(backend);
+    if (status === "gone") {
+      await pruneRecentFolders().catch(() => {});
+      return renderStart({ reason: goneMessage(stored) });
+    }
     return renderStart({ stored });
   }
   renderStart({});
@@ -1819,7 +1886,21 @@ async function createProject() {
 }
 
 // `projectId`: the project to show once the folder is open.
+const goneMessage = (handle) => `“${handle.name}” was deleted or moved`;
+
 async function reconnect(handle, projectId = null) {
+  // A deleted folder never answers requestPermission: check it first.
+  if ((await folderStatus(handle).catch(() => "gone")) === "gone") {
+    toast(`${goneMessage(handle)}.`, "error");
+    await pruneRecentFolders().catch(() => {});
+    if (state.backend) {
+      state.otherFolders = await otherFolders(state.backend.root);
+      renderProjectSelect();
+    } else {
+      renderStart({ reason: goneMessage(handle) });
+    }
+    return;
+  }
   const perm = await handle.requestPermission({ mode: "readwrite" }).catch(() => "denied");
   if (perm !== "granted") return toast("Permission to the folder was not granted.", "error");
   if (projectId) location.hash = `project=${encodeURIComponent(projectId)}`;
@@ -1839,9 +1920,11 @@ async function connect(backend) {
   renderTopbar();
 }
 
-function disconnect(reason) {
+// `gone`: the folder itself was deleted or moved, so don't offer to reopen it.
+function disconnect(reason, { gone = false } = {}) {
   if (state.watcher) state.watcher.stop();
-  const stored = state.backend && !state.backend.readonly ? state.backend.root : null;
+  const stored = !gone && state.backend && !state.backend.readonly ? state.backend.root : null;
+  if (gone) pruneRecentFolders().catch(() => {});
   closeDrawer();
   Object.assign(state, { backend: null, watcher: null, board: null, signature: "" });
   renderNotices();
@@ -1870,7 +1953,12 @@ function refresh() {
     } catch (err) {
       if (state.backend !== backend) return;
       if (err.name === "NotAllowedError" || err.name === "NotFoundError") {
-        disconnect("Lost access to the folder.");
+        // A ticket deleted mid-scan also throws NotFoundError: only give up
+        // on the folder if the folder itself is the problem.
+        const status = await backend.status().catch(() => "gone");
+        if (state.backend !== backend || status === "granted") return;
+        if (status === "gone") disconnect(goneMessage(backend.root), { gone: true });
+        else disconnect("Lost access to the folder.");
       } else {
         toast(`Could not read the folder: ${err.message}`, "error");
       }
@@ -1931,9 +2019,12 @@ function selectProject(projectId, { pushUrl }) {
 
 async function otherFolders(root) {
   const others = [];
-  for (const f of await loadRecentFolders()) {
-    if (!(await f.handle.isSameEntry(root).catch(() => false))) others.push(f);
-  }
+  // Deleted folders are dropped here, so they don't linger in the dropdown.
+  const recent = await pruneRecentFolders().catch(() => []);
+  const same = await Promise.all(recent.map((f) => sameEntry(f.handle, root)));
+  recent.forEach((f, i) => {
+    if (!same[i]) others.push(f);
+  });
   return others;
 }
 
@@ -2052,7 +2143,7 @@ function renderStart({ stored = null, reason = "", empty = false }) {
       </div>`;
   } else {
     body = `
-      <h2>Open a ticket folder</h2>
+      <h2>${reason ? escapeHtml(reason) : "Open a ticket folder"}</h2>
       <p>Pick the folder that holds your tickets: the one containing <code>tickets/</code>,
       or a project folder with a <code>clonear.md</code> and <code>todo/</code>, <code>done/</code>…
       Changes you make here are written straight to the <code>.md</code> files, and changes made

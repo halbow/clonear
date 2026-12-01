@@ -9,9 +9,11 @@ import {
   SIZES,
   defaultPrefix,
   directoryFromFiles,
+  folderStatus,
   fsSupported,
   loadHandle,
-  loadRecentFolders,
+  pruneRecentFolders,
+  sameEntry,
   nextTicketId,
   normalizePrefix,
   prefixRenames,
@@ -101,7 +103,12 @@ async function boot() {
   const stored = fsSupported ? await loadHandle() : null;
   if (stored) {
     const backend = new FsBackend(stored);
-    if (await backend.hasPermission().catch(() => false)) return connect(backend);
+    const status = await backend.status().catch(() => "gone");
+    if (status === "granted") return connect(backend);
+    if (status === "gone") {
+      await pruneRecentFolders().catch(() => {});
+      return renderStart({ reason: goneMessage(stored) });
+    }
     return renderStart({ stored });
   }
   renderStart({});
@@ -155,7 +162,21 @@ async function createProject() {
 }
 
 // `projectId`: the project to show once the folder is open.
+const goneMessage = (handle) => `“${handle.name}” was deleted or moved`;
+
 async function reconnect(handle, projectId = null) {
+  // A deleted folder never answers requestPermission: check it first.
+  if ((await folderStatus(handle).catch(() => "gone")) === "gone") {
+    toast(`${goneMessage(handle)}.`, "error");
+    await pruneRecentFolders().catch(() => {});
+    if (state.backend) {
+      state.otherFolders = await otherFolders(state.backend.root);
+      renderProjectSelect();
+    } else {
+      renderStart({ reason: goneMessage(handle) });
+    }
+    return;
+  }
   const perm = await handle.requestPermission({ mode: "readwrite" }).catch(() => "denied");
   if (perm !== "granted") return toast("Permission to the folder was not granted.", "error");
   if (projectId) location.hash = `project=${encodeURIComponent(projectId)}`;
@@ -175,9 +196,11 @@ async function connect(backend) {
   renderTopbar();
 }
 
-function disconnect(reason) {
+// `gone`: the folder itself was deleted or moved, so don't offer to reopen it.
+function disconnect(reason, { gone = false } = {}) {
   if (state.watcher) state.watcher.stop();
-  const stored = state.backend && !state.backend.readonly ? state.backend.root : null;
+  const stored = !gone && state.backend && !state.backend.readonly ? state.backend.root : null;
+  if (gone) pruneRecentFolders().catch(() => {});
   closeDrawer();
   Object.assign(state, { backend: null, watcher: null, board: null, signature: "" });
   renderNotices();
@@ -206,7 +229,12 @@ function refresh() {
     } catch (err) {
       if (state.backend !== backend) return;
       if (err.name === "NotAllowedError" || err.name === "NotFoundError") {
-        disconnect("Lost access to the folder.");
+        // A ticket deleted mid-scan also throws NotFoundError: only give up
+        // on the folder if the folder itself is the problem.
+        const status = await backend.status().catch(() => "gone");
+        if (state.backend !== backend || status === "granted") return;
+        if (status === "gone") disconnect(goneMessage(backend.root), { gone: true });
+        else disconnect("Lost access to the folder.");
       } else {
         toast(`Could not read the folder: ${err.message}`, "error");
       }
@@ -267,9 +295,12 @@ function selectProject(projectId, { pushUrl }) {
 
 async function otherFolders(root) {
   const others = [];
-  for (const f of await loadRecentFolders()) {
-    if (!(await f.handle.isSameEntry(root).catch(() => false))) others.push(f);
-  }
+  // Deleted folders are dropped here, so they don't linger in the dropdown.
+  const recent = await pruneRecentFolders().catch(() => []);
+  const same = await Promise.all(recent.map((f) => sameEntry(f.handle, root)));
+  recent.forEach((f, i) => {
+    if (!same[i]) others.push(f);
+  });
   return others;
 }
 
@@ -388,7 +419,7 @@ function renderStart({ stored = null, reason = "", empty = false }) {
       </div>`;
   } else {
     body = `
-      <h2>Open a ticket folder</h2>
+      <h2>${reason ? escapeHtml(reason) : "Open a ticket folder"}</h2>
       <p>Pick the folder that holds your tickets: the one containing <code>tickets/</code>,
       or a project folder with a <code>clonear.md</code> and <code>todo/</code>, <code>done/</code>…
       Changes you make here are written straight to the <code>.md</code> files, and changes made

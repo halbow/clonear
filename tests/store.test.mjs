@@ -5,12 +5,15 @@ import { FORMAT_VERSION, initClonearMd } from "../app/lib/format.js";
 import {
   ReadOnlyBackend,
   directoryFromFiles,
+  folderStatus,
   nextTicketId,
   normalizePrefix,
   prefixRenames,
   projectFromParts,
+  sameEntry,
   ticketFromText,
   updateClonearMd,
+  withTimeout,
 } from "../app/lib/store.js";
 
 const md = (version) => `---\nversion: ${version}\n---\n`;
@@ -157,4 +160,42 @@ test("a new prefix renames the tickets using the current one", () => {
   assert.deepEqual(ids(prefixRenames(withTickets("CLO", ["CLO-1", "NOTE"]), "APP")), ["CLO-1>APP-1"]);
   assert.deepEqual(prefixRenames(withTickets("CLO", ["CLO-1"]), "CLO"), []);
   assert.deepEqual(prefixRenames(withTickets("CLO", ["CLO-1"]), ""), []);
+});
+
+// --------------------------------------------------------------------------- //
+// Stored folder handles whose folder was deleted
+// --------------------------------------------------------------------------- //
+const never = () => new Promise(() => {});
+const notFound = () => Promise.reject(Object.assign(new Error("gone"), { name: "NotFoundError" }));
+const fakeDir = ({ perm = () => Promise.resolve("granted"), read = () => Promise.resolve({ done: true }), same } = {}) => ({
+  name: "tickets",
+  queryPermission: perm,
+  values: () => ({ next: read }),
+  isSameEntry: same || (() => Promise.resolve(true)),
+});
+
+test("withTimeout falls back when the promise never settles", async () => {
+  assert.equal(await withTimeout(never(), 10, "late"), "late");
+  assert.equal(await withTimeout(Promise.resolve("ok"), 10, "late"), "ok");
+});
+
+test("a readable folder is granted", async () => {
+  assert.equal(await folderStatus(fakeDir(), 10), "granted");
+});
+
+test("a folder that still needs permission is not mistaken for a deleted one", async () => {
+  assert.equal(await folderStatus(fakeDir({ perm: () => Promise.resolve("prompt") }), 10), "prompt");
+});
+
+test("a deleted folder is gone, whether Chrome hangs or throws", async () => {
+  assert.equal(await folderStatus(fakeDir({ perm: never }), 10), "gone");
+  assert.equal(await folderStatus(fakeDir({ perm: notFound }), 10), "gone");
+  assert.equal(await folderStatus(fakeDir({ read: never }), 10), "gone");
+  assert.equal(await folderStatus(fakeDir({ read: notFound }), 10), "gone");
+});
+
+test("sameEntry answers false for a handle that hangs or throws", async () => {
+  assert.equal(await sameEntry(fakeDir({ same: never }), {}, 10), false);
+  assert.equal(await sameEntry(fakeDir({ same: notFound }), {}, 10), false);
+  assert.equal(await sameEntry(fakeDir(), {}, 10), true);
 });
